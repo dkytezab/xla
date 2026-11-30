@@ -193,11 +193,15 @@ void ComputeInPlaceOperationAliasedValues(const HloValue& value,
          alias_info->GetInPlaceInputOutputPairs(instruction)) {
       if (position.index == operand_and_output_index.second) {
         const HloOperandIndex& operand_index = operand_and_output_index.first;
-        const HloValue& operand_value = dataflow.GetUniqueValueAt(
-            instruction->operand(operand_index.operand_number),
-            operand_index.operand_index);
-        VLOG(3) << " operand value " << operand_value << " aliases.";
-        aliased_values.insert(&operand_value);
+        for (const HloValue* operand_value :
+             dataflow
+                 .GetValueSet(
+                     instruction->operand(operand_index.operand_number),
+                     operand_index.operand_index)
+                 .values()) {
+          VLOG(3) << " operand value " << *operand_value << " aliases.";
+          aliased_values.insert(operand_value);
+        }
       }
     }
   }
@@ -208,10 +212,13 @@ void ComputeInPlaceOperationAliasedValues(const HloValue& value,
       const HloOperandIndex& operand_index = operand_and_output_index.first;
       if (use.operand_number == operand_index.operand_number &&
           use.operand_index == operand_index.operand_index) {
-        const HloValue& use_value = dataflow.GetUniqueValueAt(
-            use.instruction, operand_and_output_index.second);
-        VLOG(3) << " use value " << use_value << " aliases.";
-        aliased_values.insert(&use_value);
+        for (const HloValue* use_value :
+             dataflow
+                 .GetValueSet(use.instruction, operand_and_output_index.second)
+                 .values()) {
+          VLOG(3) << " use value " << *use_value << " aliases.";
+          aliased_values.insert(use_value);
+        }
       }
     }
   }

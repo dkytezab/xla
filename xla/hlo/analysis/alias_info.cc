@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/hlo/analysis/alias_info.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <tuple>
@@ -23,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "xla/hlo/analysis/hlo_operand_index.h"
@@ -211,19 +213,155 @@ AliasInfo::GetInPlaceInputOutputPairs(const HloInstruction* user) const {
       return {};
     }
   }
-  if (user->opcode() == HloOpcode::kCall ||
-      user->opcode() == HloOpcode::kCustomCall) {
+  if (user->opcode() == HloOpcode::kCall) {
     const auto* callable = Cast<HloCallableInstruction>(user);
     const auto& aliasing_pairs = callable->output_to_operand_aliasing();
     std::vector<std::pair<HloOperandIndex, ShapeIndex>> in_place_pairs;
     in_place_pairs.reserve(aliasing_pairs.size());
     for (const auto& pair : aliasing_pairs) {
-      ShapeIndex output_shape_index = pair.first;
-      int64_t operand_index = pair.second.first;
-      ShapeIndex operand_shape_index = pair.second.second;
       in_place_pairs.push_back(
-          {HloOperandIndex{operand_index, {operand_shape_index}},
-           output_shape_index});
+          {HloOperandIndex{pair.second.first, pair.second.second}, pair.first});
+    }
+    return in_place_pairs;
+  }
+  if (user->opcode() == HloOpcode::kCustomCall) {
+    const auto* custom_call = Cast<HloCustomCallInstruction>(user);
+    const auto& aliasing_pairs = custom_call->output_to_operand_aliasing();
+    auto is_valid_entry = [&](const auto& pair) {
+      const ShapeIndex& output_shape_index = pair.first;
+      const int64_t operand_index = pair.second.first;
+      const ShapeIndex& operand_shape_index = pair.second.second;
+      return ShapeUtil::IndexIsValid(user->shape(), output_shape_index) &&
+             operand_index >= 0 && operand_index < user->operand_count() &&
+             ShapeUtil::IndexIsValid(user->operand(operand_index)->shape(),
+                                     operand_shape_index);
+    };
+
+    bool has_tuple_entry = false;
+    for (const auto& pair : aliasing_pairs) {
+      if (!is_valid_entry(pair)) {
+        continue;
+      }
+      if (ShapeUtil::GetSubshape(user->shape(), pair.first).IsTuple() &&
+          ShapeUtil::GetSubshape(user->operand(pair.second.first)->shape(),
+                                 pair.second.second)
+              .IsTuple()) {
+        has_tuple_entry = true;
+        break;
+      }
+    }
+
+    std::vector<std::pair<HloOperandIndex, ShapeIndex>> in_place_pairs;
+    in_place_pairs.reserve(aliasing_pairs.size());
+    if (!has_tuple_entry) {
+      for (const auto& pair : aliasing_pairs) {
+        if (!is_valid_entry(pair)) {
+          continue;
+        }
+        in_place_pairs.push_back(
+            {HloOperandIndex{pair.second.first, pair.second.second},
+             pair.first});
+      }
+      return in_place_pairs;
+    }
+
+    // Filter to valid entries with unique output indices so invalid or
+    // duplicate entries neither emit pairs nor suppress parent tuple expansion.
+    struct ValidEntry {
+      const ShapeIndex* output_index;
+      int64_t operand_number;
+      const ShapeIndex* operand_index;
+      bool is_tuple_pair;
+    };
+    std::vector<ValidEntry> valid_entries;
+    valid_entries.reserve(aliasing_pairs.size());
+    absl::flat_hash_set<ShapeIndexView> explicit_output_indices;
+    explicit_output_indices.reserve(aliasing_pairs.size());
+    absl::flat_hash_set<std::pair<int64_t, ShapeIndexView>>
+        explicit_operand_indices;
+    explicit_operand_indices.reserve(aliasing_pairs.size());
+    absl::flat_hash_set<HloOperandIndex> claimed_operand_leaves;
+    for (const auto& pair : aliasing_pairs) {
+      if (!is_valid_entry(pair)) {
+        continue;
+      }
+      if (!explicit_output_indices.insert(pair.first).second) {
+        continue;
+      }
+      const int64_t operand_index = pair.second.first;
+      const ShapeIndex& operand_shape_index = pair.second.second;
+      const bool is_tuple_pair =
+          ShapeUtil::GetSubshape(user->shape(), pair.first).IsTuple() &&
+          ShapeUtil::GetSubshape(user->operand(operand_index)->shape(),
+                                 operand_shape_index)
+              .IsTuple();
+      explicit_operand_indices.emplace(operand_index, operand_shape_index);
+      if (!is_tuple_pair) {
+        claimed_operand_leaves.insert(
+            HloOperandIndex{operand_index, operand_shape_index});
+      }
+      valid_entries.push_back(
+          {&pair.first, operand_index, &operand_shape_index, is_tuple_pair});
+    }
+
+    // Emit non tuple entries directly and expand tuple entries to their non
+    // overridden leaf pairs, omitting the unexpanded parent tuple pair so
+    // callers never traverse overridden children through it.
+    for (const ValidEntry& entry : valid_entries) {
+      const ShapeIndex& output_shape_index = *entry.output_index;
+      const int64_t operand_index = entry.operand_number;
+      const ShapeIndex& operand_shape_index = *entry.operand_index;
+      if (!entry.is_tuple_pair) {
+        in_place_pairs.push_back(
+            {HloOperandIndex{operand_index, operand_shape_index},
+             output_shape_index});
+        continue;
+      }
+      const Shape& operand_root_shape = user->operand(operand_index)->shape();
+      const Shape& output_subshape =
+          ShapeUtil::GetSubshape(user->shape(), output_shape_index);
+      ShapeUtil::ForEachLeafShape(
+          output_subshape,
+          [&](const Shape& leaf_shape, const ShapeIndex& local_idx) {
+            ShapeIndex leaf_output_index = output_shape_index;
+            leaf_output_index.insert(leaf_output_index.end(), local_idx.begin(),
+                                     local_idx.end());
+            for (size_t len = output_shape_index.size() + 1;
+                 len <= leaf_output_index.size(); ++len) {
+              if (explicit_output_indices.contains(
+                      ShapeIndexView(leaf_output_index.data(), len))) {
+                return;
+              }
+            }
+            ShapeIndex leaf_operand_index = operand_shape_index;
+            leaf_operand_index.insert(leaf_operand_index.end(),
+                                      local_idx.begin(), local_idx.end());
+            if (!ShapeUtil::IndexIsValid(operand_root_shape,
+                                         leaf_operand_index)) {
+              return;
+            }
+            const Shape& leaf_operand_shape =
+                ShapeUtil::GetSubshape(operand_root_shape, leaf_operand_index);
+            if (leaf_operand_shape.IsTuple() ||
+                leaf_operand_shape.IsToken() != leaf_shape.IsToken()) {
+              return;
+            }
+            for (size_t len = operand_shape_index.size() + 1;
+                 len <= leaf_operand_index.size(); ++len) {
+              if (explicit_operand_indices.contains(std::pair{
+                      operand_index,
+                      ShapeIndexView(leaf_operand_index.data(), len)})) {
+                return;
+              }
+            }
+            HloOperandIndex leaf_operand{operand_index,
+                                         std::move(leaf_operand_index)};
+            if (!claimed_operand_leaves.insert(leaf_operand).second) {
+              return;
+            }
+            in_place_pairs.push_back(
+                {std::move(leaf_operand), std::move(leaf_output_index)});
+          });
     }
     return in_place_pairs;
   }
