@@ -16,8 +16,12 @@ limitations under the License.
 #include "xla/codegen/xtile/phased_kernel_plan.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/status/status.h"
@@ -28,16 +32,24 @@ limitations under the License.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/tiling/tile.h"
+#include "xla/codegen/tiling/tiled_hlo.h"
+#include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/peer_ops.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/lib/core/bits.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::xtile {
@@ -154,6 +166,54 @@ void AddIncomingEdges(
   graph.num_stages = std::max(graph.num_stages, node.stage + 1);
 }
 
+// Tiles one node, from `root` back to what it reads.
+//  - Stops at the @all_to_all results in `bounds`; fusion parameters are
+//    reached as usual.
+//  - `tile` is the output tile; sizes are rounded up to a power of two.
+// Example: tile {16, 16} on f32[256,128] -> 16x16 tiles of `root` and of
+// everything it reads.
+absl::StatusOr<gpu::TiledHloComputation> TilePeerSubgraph(
+    const HloInstruction* root, absl::Span<const HloInstruction* const> bounds,
+    absl::Span<const int64_t> tile, mlir::MLIRContext* mlir_context) {
+  std::unique_ptr<HloFusionAdaptor> adaptor =
+      HloFusionAdaptor::ForSubgraph({root}, bounds);
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<gpu::TilingSpace> space,
+                        gpu::TilingSpace::Create(*adaptor, mlir_context));
+  BlockLevelParameters params;
+  params.output_tile_sizes.emplace_back(tile.begin(), tile.end());
+  ABSL_ASSIGN_OR_RETURN(
+      llvm::SmallVector<int64_t> sizes,
+      GetTilingSpaceConcreteSizes(
+          *space, params, /*enable_same_shape_multi_output_fusion=*/false));
+  for (int64_t& s : sizes) {
+    s = tsl::NextPowerOfTwoS64(s);
+  }
+  ABSL_RETURN_IF_ERROR(space->AssignTileSizes(sizes));
+  ABSL_ASSIGN_OR_RETURN(
+      gpu::TiledHloComputation tiled,
+      gpu::TiledHloComputation::Tile(*adaptor, std::move(space)));
+  tiled.Simplify();
+  tiled.SortInstructionsPostOrder();
+  return tiled;
+}
+
+using LeafInstMap =
+    llvm::DenseMap<const HloInstruction*,
+                   llvm::SmallVector<const gpu::TiledHloInstruction*, 1>>;
+
+void CollectBoundaryLeaves(const gpu::TiledHloRegion& region,
+                           absl::Span<const HloInstruction* const> boundaries,
+                           LeafInstMap& leaves) {
+  for (const gpu::TiledHloInstruction* ti : region.instructions()) {
+    if (absl::c_linear_search(boundaries, ti->hlo())) {
+      leaves[ti->hlo()].push_back(ti);
+    }
+    for (const gpu::TiledHloRegion& sub : ti->hlo_regions()) {
+      CollectBoundaryLeaves(sub, boundaries, leaves);
+    }
+  }
+}
+
 }  // namespace
 
 absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
@@ -203,6 +263,95 @@ absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
     return absl::InvalidArgumentError("Fusion contains no peer ops.");
   }
   return graph;
+}
+
+absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
+    const PeerOpGraph& graph,
+    absl::Span<const std::vector<int64_t>> output_tile_sizes,
+    mlir::MLIRContext* mlir_context) {
+  if (graph.output_node_ids.empty() ||
+      output_tile_sizes.size() != graph.output_node_ids.size()) {
+    return absl::InvalidArgumentError("Expected one output tile per root.");
+  }
+
+  PeerOpTiling tiling;
+  tiling.nodes.resize(graph.nodes.size());
+  tiling.edge_tiled_loads.resize(graph.edges.size());
+  for (size_t i = 0; i < graph.output_node_ids.size(); ++i) {
+    tiling.nodes[graph.output_node_ids[i]].tile_sizes = output_tile_sizes[i];
+  }
+
+  // Walk the nodes from last to first, so readers come before senders.
+  // For each node:
+  //  - Tile it from its output back to the parameters and @all_to_all
+  //    results it reads.
+  //  - For each @all_to_all it reads, give that op's send node the tile
+  //    this node loads.
+  // A node that reads only parameters skips the second step.
+  for (int32_t id = static_cast<int32_t>(graph.nodes.size()) - 1; id >= 0;
+       --id) {
+    const PeerOpNode& node = graph.nodes[id];
+    TiledPeerOpNode& tnode = tiling.nodes[id];
+    const Shape& shape = node.root->shape();
+    if (!shape.IsArray() ||
+        tnode.tile_sizes.size() != shape.dimensions().size() ||
+        absl::c_any_of(shape.dimensions(), [](int64_t d) { return d <= 0; }) ||
+        absl::c_any_of(tnode.tile_sizes, [](int64_t d) {
+          return d <= 0 || d > (int64_t{1} << 62);
+        })) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Bad tile for ", node.root->name()));
+    }
+    for (int64_t& d : tnode.tile_sizes) {
+      d = tsl::NextPowerOfTwoS64(d);
+    }
+    if (IsXTileAllToAll(node.root) && tnode.tile_sizes[0] != 1) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Tile spans multiple peers on ", node.root->name()));
+    }
+    const HloInstruction* tiled_root =
+        node.sends() ? node.root->operand(0) : node.root;
+    ABSL_ASSIGN_OR_RETURN(tnode.tiled,
+                          TilePeerSubgraph(tiled_root, node.tile_boundaries,
+                                           tnode.tile_sizes, mlir_context));
+    if (graph.incoming_edges[id].empty()) {
+      continue;
+    }
+
+    LeafInstMap leaves;
+    CollectBoundaryLeaves(tnode.tiled->tiled_root_region(),
+                          node.tile_boundaries, leaves);
+
+    // The send node's tile is the tile this node loads from the exchange.
+    // Its dim 0 (the GPU dim) must be 1; that is checked when the send node
+    // is tiled.
+    for (size_t e : graph.incoming_edges[id]) {
+      const PeerOpEdge& edge = graph.edges[e];
+      TiledPeerOpNode& from = tiling.nodes[edge.from];
+      const HloInstruction* exchange = graph.nodes[edge.from].root;
+      auto it = leaves.find(exchange);
+      if (it == leaves.end() || it->second.empty()) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Missing tiled leaf ", exchange->name()));
+      }
+      std::vector<int64_t> leaf_tile;
+      for (const gpu::TiledHloInstruction* ti : it->second) {
+        ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> ts,
+                              ti->tile().GetStaticTileSizes());
+        std::vector<int64_t> vec(ts.begin(), ts.end());
+        if ((!leaf_tile.empty() && leaf_tile != vec) ||
+            (!from.tile_sizes.empty() && from.tile_sizes != vec)) {
+          return absl::InvalidArgumentError(
+              absl::StrCat("Conflicting tiles for ", exchange->name()));
+        }
+        leaf_tile = std::move(vec);
+      }
+      from.tile_sizes = std::move(leaf_tile);
+      tiling.edge_tiled_loads[e].assign(it->second.begin(), it->second.end());
+    }
+  }
+
+  return tiling;
 }
 
 }  // namespace xla::xtile

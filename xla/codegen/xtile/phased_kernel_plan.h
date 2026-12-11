@@ -22,7 +22,10 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -34,8 +37,9 @@ namespace xla::xtile {
 // number of @all_to_all results. If a value feeds two writes (e.g. two
 // @all_to_all ops), each write gets its own node and the shared part is
 // computed by both.
-//  - stage: which phase the node runs in, counted from 0. A node that reads
-//    an @all_to_all runs one phase after that op's send node.
+//  - stage: which stage the node runs in, counted from 0. A node that reads
+//    an @all_to_all runs one stage after that op's send node. Stages are
+//    separated by barriers.
 //  - root: what the node writes. Either an @all_to_all (the node computes the
 //    op's operand and sends it to the peers), or fusion output
 //    `output_index`.
@@ -111,6 +115,37 @@ struct PeerOpGraph {
 // Builds the PeerOpGraph for `fusion`.
 absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
     const HloFusionInstruction& fusion);
+
+// Tile sizes and tiled computation for one node.
+// Example: out = f32[256,128] with 16x16 tiles gives tile_sizes = {16, 16}.
+//  - tile_sizes: output tile size per dim, rounded up to a power of two.
+//  - tiled: the tiled computation, kept for code generation.
+struct TiledPeerOpNode {
+  std::vector<int64_t> tile_sizes;
+  std::optional<gpu::TiledHloComputation> tiled;
+};
+
+// Tiling of every node in a PeerOpGraph and each edge's @all_to_all loads.
+struct PeerOpTiling {
+  std::vector<TiledPeerOpNode> nodes;
+  // For each edge: where the reader loads that @all_to_all result inside
+  // its tiled computation (nodes[edge.to].tiled).
+  std::vector<llvm::SmallVector<const gpu::TiledHloInstruction*, 1>>
+      edge_tiled_loads;
+};
+
+// Picks tile sizes for every node and tiles its computation. A node is one
+// write of the fusion: an @all_to_all send or one fusion output (see
+// PeerOpNode).
+//  - Output nodes use `output_tile_sizes`.
+//  - A send node gets the tile its reader loads from the @all_to_all. Dim 0
+//    of that tile is the GPU dim and must be 1.
+// Example: 2 GPUs, out = f32[256,128] with 16x16 tiles reads
+// x = f32[2,128,128] -> x's send node gets tile [1,16,16].
+absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
+    const PeerOpGraph& graph,
+    absl::Span<const std::vector<int64_t>> output_tile_sizes,
+    mlir::MLIRContext* mlir_context);
 
 }  // namespace xla::xtile
 

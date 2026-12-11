@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +36,8 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "mlir/IR/MLIRContext.h"
+#include "xla/codegen/tiling/tiling_space.h"
 #include "xla/codegen/xtile/peer_ops.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -50,6 +53,7 @@ namespace {
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::Optional;
 // Returns an AllToAllConfig in JSON with one group of GPUs 0..w-1.
 std::string GroupsJson(int64_t w, absl::string_view mode) {
   std::vector<int64_t> ids(w);
@@ -141,6 +145,7 @@ class PhasedKernelPlanTest : public HloHardwareIndependentTestBase {
     return ParseFusion(hlo, /*replica_count=*/1, /*num_partitions=*/1);
   }
 
+  mlir::MLIRContext mlir_context_;
   std::vector<std::unique_ptr<HloModule>> modules_;
 };
 
@@ -174,7 +179,7 @@ constexpr char kTwoExchangesHlo[] = R"(
     ROOT f = (f32[2,8], f32[2,8]) fusion(p0, p1), kind=kCustom, calls=f
   })";
 
-TEST_F(PhasedKernelPlanTest, BuildsGraphForDiamondAndTwoStageChain) {
+TEST_F(PhasedKernelPlanTest, BuildsGraphAndTilesDiamondAndTwoStageChain) {
   constexpr char kHlo[] = R"(
     HloModule m
     f {
@@ -209,6 +214,21 @@ TEST_F(PhasedKernelPlanTest, BuildsGraphForDiamondAndTwoStageChain) {
   ASSERT_EQ(graph.groups.device_list().replica_groups_size(), 1);
   EXPECT_THAT(graph.groups.device_list().replica_groups(0).replica_ids(),
               ElementsAre(0, 1));
+
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling tiling,
+                       TilePeerOpGraph(graph, {{16}}, &mlir_context_));
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_TRUE(tiling.nodes[i].tiled.has_value());
+    EXPECT_EQ(tiling.edge_tiled_loads[i].size(), 1);
+  }
+  EXPECT_THAT(tiling.nodes[0].tile_sizes, ElementsAre(1, 16));
+  EXPECT_THAT(tiling.nodes[1].tile_sizes, ElementsAre(1, 16));
+  EXPECT_THAT(tiling.nodes[2].tile_sizes, ElementsAre(16));
+
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling rounded,
+                       TilePeerOpGraph(graph, {{3}}, &mlir_context_));
+  EXPECT_THAT(rounded.nodes[0].tile_sizes, ElementsAre(1, 4));
+  EXPECT_THAT(rounded.nodes[2].tile_sizes, ElementsAre(4));
 }
 
 TEST_F(PhasedKernelPlanTest, CountsPartitionsInCrossReplicaAndPartitionMode) {
@@ -440,6 +460,118 @@ INSTANTIATE_TEST_SUITE_P(
          .err = "Invalid all-to-all",
          .replica_count = 2,
          .num_partitions = 2},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+std::optional<int64_t> FirstSequentialTileSize(const PeerOpTiling& tiling) {
+  for (const gpu::TilingSpace::DimensionInfo& dim :
+       tiling.nodes.back().tiled->tiling_space().dimensions()) {
+    if (dim.type == gpu::TilingSpace::DimensionSemantics::kSequential) {
+      return dim.tile_size;
+    }
+  }
+  return std::nullopt;
+}
+
+TEST_F(PhasedKernelPlanTest, PreservesNonReduceSequentialTileSize) {
+  constexpr char kHlo[] = R"(
+    HloModule m
+    f {
+      p0 = f32[2,8] parameter(0)
+      x = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+      p1 = f32[8,4] parameter(1)
+      ROOT out = f32[2,4] dot(x, p1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+    ENTRY e {
+      p0 = f32[2,8] parameter(0)
+      p1 = f32[8,4] parameter(1)
+      ROOT f = f32[2,4] fusion(p0, p1), kind=kCustom, calls=f
+    })";
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph,
+                       BuildPeerOpGraph(*ParseFusion(PeerHlo(kHlo, 2))));
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling tiling,
+                       TilePeerOpGraph(graph, {{1, 4}}, &mlir_context_));
+  EXPECT_THAT(tiling.nodes[0].tile_sizes, ElementsAre(1, 8));
+  EXPECT_THAT(FirstSequentialTileSize(tiling), Optional(8));
+}
+
+struct InvalidTilingCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  std::string err;
+};
+class InvalidPeerOpTilingTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<InvalidTilingCase> {};
+
+TEST_P(InvalidPeerOpTilingTest, RejectsInvalidTiling) {
+  const InvalidTilingCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph,
+                       BuildPeerOpGraph(*ParseFusion(tc.hlo)));
+  EXPECT_THAT(TilePeerOpGraph(graph, tc.out_tiles, &mlir_context_),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr(tc.err)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidPeerOpTilingTests, InvalidPeerOpTilingTest,
+    testing::ValuesIn<InvalidTilingCase>({
+        {.name = "OutputTileCountMismatch",
+         .hlo = PeerHlo(kSingleExchangeHlo, 2, absl::string_view("f32[2,8]")),
+         .out_tiles = {},
+         .err = "Expected one output tile per root."},
+        {.name = "TileSpansMultiplePeers",
+         .hlo = PeerHlo(kSingleExchangeHlo, 2, absl::string_view("f32[2,8]")),
+         .out_tiles = {{2, 8}},
+         .err = "Tile spans multiple peers"},
+        {.name = "TileSpansMultiplePeersOnSendNode",
+         .hlo = PeerHlo(R"(
+           HloModule m
+           f {
+             p0 = f32[2,8] parameter(0)
+             x = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[2,8] negate(x)
+           }
+           ENTRY e {
+             p0 = f32[2,8] parameter(0)
+             ROOT f = f32[2,8] fusion(p0), kind=kCustom, calls=f
+           })",
+                        2),
+         .out_tiles = {{2, 8}},
+         .err = "Tile spans multiple peers"},
+        {.name = "ConflictingTilesAcrossReaders",
+         .hlo = PeerHlo(R"(
+           HloModule m
+           f {
+             p0 = f32[2,64] parameter(0)
+             x = f32[2,64] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             n0 = f32[2,64] negate(x)
+             n1 = f32[2,64] exponential(x)
+             ROOT t = (f32[2,64], f32[2,64]) tuple(n0, n1)
+           }
+           ENTRY e {
+             p0 = f32[2,64] parameter(0)
+             ROOT f = (f32[2,64], f32[2,64]) fusion(p0), kind=kCustom, calls=f
+           })",
+                        2),
+         .out_tiles = {{1, 16}, {1, 32}},
+         .err = "Conflicting tiles for"},
+        {.name = "ConflictingTilesWithinReader",
+         .hlo = PeerHlo(R"(
+           HloModule m
+           f {
+             p0 = f32[2,8] parameter(0)
+             x = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             tx = f32[8,2] transpose(x), dimensions={1,0}
+             ROOT out = f32[2,2] dot(x, tx), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+           }
+           ENTRY e {
+             p0 = f32[2,8] parameter(0)
+             ROOT f = f32[2,2] fusion(p0), kind=kCustom, calls=f
+           })",
+                        2),
+         .out_tiles = {{1, 2}},
+         .err = "Conflicting tiles for"},
     }),
     [](const auto& info) { return info.param.name; });
 

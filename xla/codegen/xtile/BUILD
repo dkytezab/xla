@@ -141,12 +141,18 @@ cc_library(
     hdrs = ["phased_kernel_plan.h"],
     compatible_with = get_compatible_with_portable(),
     deps = [
+        ":block_level_parameters",
         ":peer_ops",
+        ":tiling_from_block_parameters",
         ":xtile_config_proto_cc",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
+        "//xla/codegen/tiling:tile",
+        "//xla/codegen/tiling:tiled_hlo",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/utils:hlo_traversal",
         "//xla/service:hlo_module_config",
+        "//xla/tsl/lib/core:bits",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
@@ -154,6 +160,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
     ],
 )
 
@@ -164,6 +171,7 @@ xla_cc_test(
         ":peer_ops",
         ":phased_kernel_plan",
         "//xla:xla_data_proto_cc",
+        "//xla/codegen/tiling:tile",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/testlib:verified_hlo_module",
@@ -177,5 +185,6 @@ xla_cc_test(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@llvm-project//mlir:IR",
     ],
 )
