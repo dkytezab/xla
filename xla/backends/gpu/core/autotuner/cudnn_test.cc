@@ -551,6 +551,29 @@ TEST_F(CudnnBackendTest, DoesNotSupportRaggedDotTritonFusion) {
   EXPECT_THAT(backend_->GetSupportedConfigs(fusion), IsOkAndHolds(IsEmpty()));
 }
 
+TEST_F(CudnnBackendTest, DoesNotSupportLoopConvolutionFusion) {
+  constexpr absl::string_view kLoopConvolutionFusionHlo = R"hlo(
+  wrapped_conv_computation {
+    p0 = f32[1,4,4,4,4,8] parameter(0)
+    p1 = f32[8,2,2,2,2,16] parameter(1)
+    ROOT conv = f32[16,3,3,3,3,1] convolution(p0, p1),
+      window={size=2x2x2x2}, dim_labels=b0123f_i0123o->f0123b
+  }
+
+  ENTRY e {
+    p0 = f32[1,4,4,4,4,8] parameter(0)
+    p1 = f32[8,2,2,2,2,16] parameter(1)
+    ROOT wrapped_conv = f32[16,3,3,3,3,1] fusion(p0, p1), kind=kLoop,
+      calls=wrapped_conv_computation
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kLoopConvolutionFusionHlo));
+  const HloInstruction& fusion =
+      *hlo_module->entry_computation()->root_instruction();
+  EXPECT_FALSE(backend_->IsSupported(fusion));
+  EXPECT_THAT(backend_->GetSupportedConfigs(fusion), IsOkAndHolds(IsEmpty()));
+}
+
 TEST_F(CudnnBackendTest, GetSupportedConfigsFromCudnnCustomCall) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseAndReturnVerifiedModule(kCudnnCustomCallHlo));

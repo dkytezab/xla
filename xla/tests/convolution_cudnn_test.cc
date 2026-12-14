@@ -296,5 +296,20 @@ TEST_F(ConvolutionHloTest, TestCudnnConvBiasActivationForward) {
   EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-3, 1e-3}));
 }
 
+// 4D spatial convolutions are unsupported by cuDNN and fall back to a loop
+// fusion, which the cuDNN autotuner must not claim.
+TEST_F(ConvolutionHloTest, TestConv4DSpatial) {
+  constexpr absl::string_view kHlo = R"(
+HloModule TestModule
+
+ENTRY TestComputation {
+  %input = f32[1,4,4,4,4,8] parameter(0)
+  %filter = f32[8,2,2,2,2,16] parameter(1)
+  ROOT %conv = f32[16,3,3,3,3,1] convolution(%input, %filter),
+      window={size=2x2x2x2}, dim_labels=b0123f_i0123o->f0123b
+})";
+  EXPECT_TRUE(RunAndCompare(kHlo, ErrorSpec{1e-3, 1e-3}));
+}
+
 }  // namespace
 }  // namespace xla
