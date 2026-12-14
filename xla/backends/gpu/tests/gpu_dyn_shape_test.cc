@@ -233,5 +233,98 @@ TEST_F(GpuDynamicShapeTest, ExecutePadToStaticZeroDynamicSize) {
   EXPECT_EQ(outputs[1].Get<int32_t>({}), 0);
 }
 
+TEST_F(GpuDynamicShapeTest, ExecuteDynamicSelectAndScatterSamePadding) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule DynamicSelectAndScatterSamePadding
+
+%ge_select (lhs: f32[], rhs: f32[]) -> pred[] {
+  %lhs = f32[] parameter(0)
+  %rhs = f32[] parameter(1)
+  ROOT %cmp = pred[] compare(%lhs, %rhs), direction=GE
+}
+
+%add_scatter (lhs: f32[], rhs: f32[]) -> f32[] {
+  %lhs = f32[] parameter(0)
+  %rhs = f32[] parameter(1)
+  ROOT %add = f32[] add(%lhs, %rhs)
+}
+
+ENTRY %main (input: f32[6], source: f32[3], input_size: s32[], source_size: s32[]) -> f32[<=6] {
+  %input = f32[6] parameter(0)
+  %source = f32[3] parameter(1)
+  %input_size = s32[] parameter(2)
+  %source_size = s32[] parameter(3)
+  %dyn_input = f32[<=6] set-dimension-size(%input, %input_size), dimensions={0}
+  %dyn_source = f32[<=3] set-dimension-size(%source, %source_size), dimensions={0}
+  %init = f32[] constant(0)
+  ROOT %dsas = f32[<=6] custom-call(%dyn_input, %dyn_source, %init),
+    custom_call_target="DynamicSelectAndScatterSamePadding",
+    window={size=5 stride=2 pad=1_2},
+    called_computations={%ge_select, %add_scatter}
+}
+)hlo";
+
+  // At input_size=3, SAME padding uses pad_before=2 (vs static 1), so both
+  // active windows [-2..2] and [0..4] select input[0] = -1 (10 + 20 = 30).
+  Literal input =
+      LiteralUtil::CreateR1<float>({-1.0f, -5.0f, -3.0f, 99.0f, 99.0f, 99.0f});
+  Literal source = LiteralUtil::CreateR1<float>({10.0f, 20.0f, 1000.0f});
+  Literal input_size = LiteralUtil::CreateR0<int32_t>(3);
+  Literal source_size = LiteralUtil::CreateR0<int32_t>(2);
+  Literal expected = LiteralUtil::CreateR1<float>({30.0f, 0.0f, 0.0f});
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(
+      Literal result,
+      Execute(std::move(module), {&input, &source, &input_size, &source_size}));
+  EXPECT_EQ(result, expected);
+}
+
+TEST_F(GpuDynamicShapeTest, ExecuteDynamicScatter) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule DynamicScatter
+
+%add_scatter (lhs: c128[], rhs: c128[]) -> c128[] {
+  %lhs = c128[] parameter(0)
+  %rhs = c128[] parameter(1)
+  ROOT %add = c128[] add(%lhs, %rhs)
+}
+
+ENTRY %main (operand: c128[3], indices: s32[4], updates: c128[4], size: s32[]) -> c128[3] {
+  %operand = c128[3] parameter(0)
+  %indices = s32[4] parameter(1)
+  %updates = c128[4] parameter(2)
+  %size = s32[] parameter(3)
+  %dyn_indices = s32[<=4] set-dimension-size(%indices, %size), dimensions={0}
+  %dyn_updates = c128[<=4] set-dimension-size(%updates, %size), dimensions={0}
+  ROOT %scatter = c128[3] scatter(%operand, %dyn_indices, %dyn_updates),
+    update_window_dims={},
+    inserted_window_dims={0},
+    scatter_dims_to_operand_dims={0},
+    index_vector_dim=1,
+    to_apply=%add_scatter
+}
+)hlo";
+
+  // c128 is expanded by GpuScatterExpander; DynamicPadder must mask indices
+  // beyond size=2 before expansion so indices[2..3] do not overwrite operand.
+  Literal operand =
+      LiteralUtil::CreateR1<complex128>({{1.0, 0.0}, {2.0, 0.0}, {3.0, 0.0}});
+  Literal indices = LiteralUtil::CreateR1<int32_t>({0, 0, 1, 2});
+  Literal updates = LiteralUtil::CreateR1<complex128>(
+      {{10.0, 1.0}, {20.0, 2.0}, {999.0, 0.0}, {999.0, 0.0}});
+  Literal size = LiteralUtil::CreateR0<int32_t>(2);
+  Literal expected =
+      LiteralUtil::CreateR1<complex128>({{31.0, 3.0}, {2.0, 0.0}, {3.0, 0.0}});
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(
+      Literal result,
+      Execute(std::move(module), {&operand, &indices, &updates, &size}));
+  EXPECT_EQ(result, expected);
+}
+
 }  // namespace
 }  // namespace xla::gpu
