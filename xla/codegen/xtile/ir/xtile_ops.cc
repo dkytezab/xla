@@ -683,8 +683,13 @@ mlir::LogicalResult DotScaledOp::verify() {
   }
 
   if (mlir::Value lhs_scale = getLhsScale()) {
-    mlir::Type scale_type =
-        mlir::cast<mlir::ShapedType>(lhs_scale.getType()).getElementType();
+    auto lhs_type = mlir::cast<mlir::ShapedType>(getLhs().getType());
+    auto lhs_scale_type = mlir::cast<mlir::ShapedType>(lhs_scale.getType());
+    if (lhs_scale_type.getRank() != lhs_type.getRank()) {
+      return emitOpError() << "LHS scale rank " << lhs_scale_type.getRank()
+                           << " does not match LHS rank " << lhs_type.getRank();
+    }
+    mlir::Type scale_type = lhs_scale_type.getElementType();
     if (!IsSupportedScaleElementType(scale_type)) {
       return emitOpError() << "LHS scale element type " << scale_type
                            << " is not supported. Supported scale element "
@@ -692,8 +697,13 @@ mlir::LogicalResult DotScaledOp::verify() {
     }
   }
   if (mlir::Value rhs_scale = getRhsScale()) {
-    mlir::Type scale_type =
-        mlir::cast<mlir::ShapedType>(rhs_scale.getType()).getElementType();
+    auto rhs_type = mlir::cast<mlir::ShapedType>(getRhs().getType());
+    auto rhs_scale_type = mlir::cast<mlir::ShapedType>(rhs_scale.getType());
+    if (rhs_scale_type.getRank() != rhs_type.getRank()) {
+      return emitOpError() << "RHS scale rank " << rhs_scale_type.getRank()
+                           << " does not match RHS rank " << rhs_type.getRank();
+    }
+    mlir::Type scale_type = rhs_scale_type.getElementType();
     if (!IsSupportedScaleElementType(scale_type)) {
       return emitOpError() << "RHS scale element type " << scale_type
                            << " is not supported. Supported scale element "

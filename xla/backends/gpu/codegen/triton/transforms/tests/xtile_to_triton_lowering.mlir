@@ -18,17 +18,18 @@
 // RUN: -canonicalize -cse \
 // RUN: | FileCheck %s
 
-// CHECK: func @lower_dot_scaled_add_to_triton(%[[LHS:.*]]: tensor<128x128xf8E5M2>, %[[LHS_SCALE:.*]]: tensor<128x4xi8>, %[[RHS:.*]]: tensor<128x256xf8E5M2>, %[[RHS_SCALE:.*]]: tensor<256x4xi8>, %[[ACC:.*]]: tensor<128x256xf32>) -> tensor<128x256xf32> {
+// CHECK: func @lower_dot_scaled_add_to_triton(%[[LHS:.*]]: tensor<128x128xf8E5M2>, %[[LHS_SCALE:.*]]: tensor<128x4xi8>, %[[RHS:.*]]: tensor<128x256xf8E5M2>, %[[RHS_SCALE:.*]]: tensor<4x256xi8>, %[[ACC:.*]]: tensor<128x256xf32>) -> tensor<128x256xf32> {
 func.func @lower_dot_scaled_add_to_triton(
   %lhs: tensor<128x128xf8E5M2>, %lhs_scale: tensor<128x4xi8>,
-  %rhs: tensor<128x256xf8E5M2>, %rhs_scale: tensor<256x4xi8>,
+  %rhs: tensor<128x256xf8E5M2>, %rhs_scale: tensor<4x256xi8>,
   %acc: tensor<128x256xf32>) -> tensor<128x256xf32> {
-  // CHECK: %[[RES:.*]] = tt.dot_scaled %[[LHS]] scale %[[LHS_SCALE]], %[[RHS]] scale %[[RHS_SCALE]], %[[ACC]] lhs = e5m2 rhs = e5m2 {fastMath = true} : tensor<128x128xf8E5M2>, tensor<128x4xi8> * tensor<128x256xf8E5M2>, tensor<256x4xi8> -> tensor<128x256xf32>
+  // CHECK: %[[RHS_SCALE_T:.*]] = tt.trans %[[RHS_SCALE]] {order = array<i32: 1, 0>} : tensor<4x256xi8> -> tensor<256x4xi8>
+  // CHECK: %[[RES:.*]] = tt.dot_scaled %[[LHS]] scale %[[LHS_SCALE]], %[[RHS]] scale %[[RHS_SCALE_T]], %[[ACC]] lhs = e5m2 rhs = e5m2 {fastMath = true} : tensor<128x128xf8E5M2>, tensor<128x4xi8> * tensor<128x256xf8E5M2>, tensor<256x4xi8> -> tensor<128x256xf32>
   // CHECK-NOT: arith.addf
   %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale
     <dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [], rhs_batching_dimensions = [], lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
      fastMath = true, lhs_elem_type = f8E5M2, rhs_elem_type = f8E5M2> : tensor<128x128xf8E5M2>,
-    tensor<128x4xi8> * tensor<128x256xf8E5M2>, tensor<256x4xi8> -> tensor<128x256xf32>
+    tensor<128x4xi8> * tensor<128x256xf8E5M2>, tensor<4x256xi8> -> tensor<128x256xf32>
   %1 = arith.addf %acc, %0 : tensor<128x256xf32>
   // CHECK: return %[[RES]] : tensor<128x256xf32>
   return %1 : tensor<128x256xf32>
@@ -36,26 +37,29 @@ func.func @lower_dot_scaled_add_to_triton(
 
 // -----
 
-// CHECK: func @lower_packed_dot_scaled_add_to_triton(%[[LHS:.*]]: tensor<128x32xi8>, %[[LHS_SCALE:.*]]: tensor<128x2xi8>, %[[RHS:.*]]: tensor<32x128xi8>, %[[RHS_SCALE:.*]]: tensor<128x2xi8>, %[[ACC:.*]]: tensor<128x128xf32>) -> tensor<128x128xf32> {
+// CHECK: func @lower_packed_dot_scaled_add_to_triton(%[[LHS:.*]]: tensor<128x32xi8>, %[[LHS_SCALE:.*]]: tensor<128x2xi8>, %[[RHS:.*]]: tensor<32x128xi8>, %[[RHS_SCALE:.*]]: tensor<2x128xi8>, %[[ACC:.*]]: tensor<128x128xf32>) -> tensor<128x128xf32> {
 func.func @lower_packed_dot_scaled_add_to_triton(
   %lhs: tensor<128x32xi8>, %lhs_scale: tensor<128x2xi8>,
-  %rhs: tensor<32x128xi8>, %rhs_scale: tensor<128x2xi8>,
+  %rhs: tensor<32x128xi8>, %rhs_scale: tensor<2x128xi8>,
   %acc: tensor<128x128xf32>) -> tensor<128x128xf32> {
-  // CHECK: %[[RES:.*]] = tt.dot_scaled %[[LHS]] scale %[[LHS_SCALE]], %[[RHS]] scale %[[RHS_SCALE]], %[[ACC]] lhs = e2m1 rhs = e2m1 {fastMath = true} : tensor<128x32xi8>, tensor<128x2xi8> * tensor<32x128xi8>, tensor<128x2xi8> -> tensor<128x128xf32>
+  // CHECK: %[[RHS_SCALE_T:.*]] = tt.trans %[[RHS_SCALE]] {order = array<i32: 1, 0>} : tensor<2x128xi8> -> tensor<128x2xi8>
+  // CHECK: %[[RES:.*]] = tt.dot_scaled %[[LHS]] scale %[[LHS_SCALE]], %[[RHS]] scale %[[RHS_SCALE_T]], %[[ACC]] lhs = e2m1 rhs = e2m1 {fastMath = true} : tensor<128x32xi8>, tensor<128x2xi8> * tensor<32x128xi8>, tensor<128x2xi8> -> tensor<128x128xf32>
   // CHECK-NOT: arith.addf
   %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale
     <dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [], rhs_batching_dimensions = [], lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
      fastMath = true, lhs_elem_type = f4E2M1FN, rhs_elem_type = f4E2M1FN> : tensor<128x32xi8>,
-    tensor<128x2xi8> * tensor<32x128xi8>, tensor<128x2xi8> -> tensor<128x128xf32>
+    tensor<128x2xi8> * tensor<32x128xi8>, tensor<2x128xi8> -> tensor<128x128xf32>
   %1 = arith.addf %acc, %0 : tensor<128x128xf32>
   // CHECK: return %[[RES]] : tensor<128x128xf32>
   return %1 : tensor<128x128xf32>
 }
 
+// -----
+
 // CHECK-LABEL: func @lower_dot_scaled_in_loop_non_canonical
 func.func @lower_dot_scaled_in_loop_non_canonical(
   %lhs: tensor<1x128x128xf8E5M2>, %lhs_scale: tensor<1x128x4xi8>,
-  %rhs: tensor<1x128x256xf8E5M2>, %rhs_scale: tensor<1x256x4xi8>,
+  %rhs: tensor<1x128x256xf8E5M2>, %rhs_scale: tensor<1x4x256xi8>,
   %acc: tensor<1x128x256xf32>) -> tensor<1x128x256xf32> {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
@@ -64,17 +68,82 @@ func.func @lower_dot_scaled_in_loop_non_canonical(
   // CHECK: %[[INIT_R:.*]] = tt.reshape %arg4 : tensor<1x128x256xf32> -> tensor<128x256xf32>
   // CHECK: %[[LOOP:.*]] = scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} iter_args(%[[ACC_2D:.*]] = %[[INIT_R]]) -> (tensor<128x256xf32>) {
   %res = scf.for %iv = %c0 to %c4 step %c1 iter_args(%accum = %acc) -> tensor<1x128x256xf32> {
-    // CHECK: %[[DOT:.*]] = tt.dot_scaled %{{.*}} scale %{{.*}}, %{{.*}} scale %{{.*}}, %[[ACC_2D]]
+    // CHECK: %[[RHS_SCALE_R:.*]] = tt.reshape %arg3 : tensor<1x4x256xi8> -> tensor<4x256xi8>
+    // CHECK: %[[RHS_SCALE_T:.*]] = tt.trans %[[RHS_SCALE_R]] {order = array<i32: 1, 0>} : tensor<4x256xi8> -> tensor<256x4xi8>
+    // CHECK: %[[DOT:.*]] = tt.dot_scaled %{{.*}} scale %{{.*}}, %{{.*}} scale %[[RHS_SCALE_T]], %[[ACC_2D]]
     // CHECK: scf.yield %[[DOT]] : tensor<128x256xf32>
     %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale
       <dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [0], rhs_batching_dimensions = [0], lhs_contracting_dimensions = [2], rhs_contracting_dimensions = [1]>,
-       fastMath = true, lhs_elem_type = f8E5M2, rhs_elem_type = f8E5M2> : tensor<1x128x128xf8E5M2>, tensor<1x128x4xi8> * tensor<1x128x256xf8E5M2>, tensor<1x256x4xi8> -> tensor<1x128x256xf32>
+       fastMath = true, lhs_elem_type = f8E5M2, rhs_elem_type = f8E5M2> : tensor<1x128x128xf8E5M2>, tensor<1x128x4xi8> * tensor<1x128x256xf8E5M2>, tensor<1x4x256xi8> -> tensor<1x128x256xf32>
     %1 = arith.addf %accum, %0 : tensor<1x128x256xf32>
     scf.yield %1 : tensor<1x128x256xf32>
   }
   // CHECK: %[[FINAL:.*]] = tt.reshape %[[LOOP]] : tensor<128x256xf32> -> tensor<1x128x256xf32>
   // CHECK: return %[[FINAL]]
   return %res : tensor<1x128x256xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func @lower_dot_scaled_rhs_k_first_unit_dim
+// CHECK-SAME: (%[[LHS:.*]]: tensor<16x128xf8E4M3FN>, %[[LHS_SCALE:.*]]: tensor<16x4xi8>, %[[RHS:.*]]: tensor<128x1x64xf8E4M3FN>, %[[RHS_SCALE:.*]]: tensor<4x1x64xi8>, %[[ACC:.*]]: tensor<16x1x64xf32>)
+func.func @lower_dot_scaled_rhs_k_first_unit_dim(
+  %lhs: tensor<16x128xf8E4M3FN>, %lhs_scale: tensor<16x4xi8>,
+  %rhs: tensor<128x1x64xf8E4M3FN>, %rhs_scale: tensor<4x1x64xi8>,
+  %acc: tensor<16x1x64xf32>) -> tensor<16x1x64xf32> {
+  // CHECK-DAG: %[[RHS_R:.*]] = tt.reshape %[[RHS]] : tensor<128x1x64xf8E4M3FN> -> tensor<128x64xf8E4M3FN>
+  // CHECK-DAG: %[[RHS_SCALE_R:.*]] = tt.reshape %[[RHS_SCALE]] : tensor<4x1x64xi8> -> tensor<4x64xi8>
+  // CHECK-DAG: %[[RHS_SCALE_T:.*]] = tt.trans %[[RHS_SCALE_R]] {order = array<i32: 1, 0>} : tensor<4x64xi8> -> tensor<64x4xi8>
+  // CHECK: tt.dot_scaled %[[LHS]] scale %[[LHS_SCALE]], %[[RHS_R]] scale %[[RHS_SCALE_T]], %{{.*}} lhs = e4m3 rhs = e4m3 {fastMath = true} : tensor<16x128xf8E4M3FN>, tensor<16x4xi8> * tensor<128x64xf8E4M3FN>, tensor<64x4xi8> -> tensor<16x64xf32>
+  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale
+    <dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [], rhs_batching_dimensions = [], lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+     fastMath = true, lhs_elem_type = f8E4M3FN, rhs_elem_type = f8E4M3FN> : tensor<16x128xf8E4M3FN>,
+    tensor<16x4xi8> * tensor<128x1x64xf8E4M3FN>, tensor<4x1x64xi8> -> tensor<16x1x64xf32>
+  %1 = arith.addf %acc, %0 : tensor<16x1x64xf32>
+  return %1 : tensor<16x1x64xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func @lower_dot_scaled_rhs_n_first_folds_scale_transpose
+// CHECK-SAME: (%[[LHS:.*]]: tensor<16x128xf8E4M3FN>, %[[LHS_SCALE:.*]]: tensor<16x4xi8>, %[[RHS:.*]]: tensor<1x64x128xf8E4M3FN>, %[[RHS_SCALE:.*]]: tensor<1x64x4xi8>, %[[ACC:.*]]: tensor<16x1x64xf32>)
+func.func @lower_dot_scaled_rhs_n_first_folds_scale_transpose(
+  %lhs: tensor<16x128xf8E4M3FN>, %lhs_scale: tensor<16x4xi8>,
+  %rhs: tensor<1x64x128xf8E4M3FN>, %rhs_scale: tensor<1x64x4xi8>,
+  %acc: tensor<16x1x64xf32>) -> tensor<16x1x64xf32> {
+  // CHECK-DAG: %[[RHS_R:.*]] = tt.reshape %[[RHS]] : tensor<1x64x128xf8E4M3FN> -> tensor<64x128xf8E4M3FN>
+  // CHECK-DAG: %[[RHS_T:.*]] = tt.trans %[[RHS_R]] {order = array<i32: 1, 0>} : tensor<64x128xf8E4M3FN> -> tensor<128x64xf8E4M3FN>
+  // CHECK-DAG: %[[RHS_SCALE_R:.*]] = tt.reshape %[[RHS_SCALE]] : tensor<1x64x4xi8> -> tensor<64x4xi8>
+  // CHECK-NOT: tt.trans %[[RHS_SCALE_R]]
+  // CHECK: tt.dot_scaled %[[LHS]] scale %[[LHS_SCALE]], %[[RHS_T]] scale %[[RHS_SCALE_R]], %{{.*}} lhs = e4m3 rhs = e4m3 {fastMath = true} : tensor<16x128xf8E4M3FN>, tensor<16x4xi8> * tensor<128x64xf8E4M3FN>, tensor<64x4xi8> -> tensor<16x64xf32>
+  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale
+    <dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [], rhs_batching_dimensions = [], lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [2]>,
+     fastMath = true, lhs_elem_type = f8E4M3FN, rhs_elem_type = f8E4M3FN> : tensor<16x128xf8E4M3FN>,
+    tensor<16x4xi8> * tensor<1x64x128xf8E4M3FN>, tensor<1x64x4xi8> -> tensor<16x1x64xf32>
+  %1 = arith.addf %acc, %0 : tensor<16x1x64xf32>
+  return %1 : tensor<16x1x64xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func @lower_dot_scaled_unit_scale_k_dim
+// CHECK-SAME: (%[[LHS:.*]]: tensor<1x16x32xf8E4M3FN>, %[[LHS_SCALE:.*]]: tensor<1x16x1xi8>, %[[RHS:.*]]: tensor<32x1x64xf8E4M3FN>, %[[RHS_SCALE:.*]]: tensor<1x1x64xi8>, %[[ACC:.*]]: tensor<1x16x1x64xf32>)
+func.func @lower_dot_scaled_unit_scale_k_dim(
+  %lhs: tensor<1x16x32xf8E4M3FN>, %lhs_scale: tensor<1x16x1xi8>,
+  %rhs: tensor<32x1x64xf8E4M3FN>, %rhs_scale: tensor<1x1x64xi8>,
+  %acc: tensor<1x16x1x64xf32>) -> tensor<1x16x1x64xf32> {
+  // CHECK-DAG: %[[LHS_R:.*]] = tt.reshape %[[LHS]] : tensor<1x16x32xf8E4M3FN> -> tensor<16x32xf8E4M3FN>
+  // CHECK-DAG: %[[LHS_SCALE_R:.*]] = tt.reshape %[[LHS_SCALE]] : tensor<1x16x1xi8> -> tensor<16x1xi8>
+  // CHECK-DAG: %[[RHS_R:.*]] = tt.reshape %[[RHS]] : tensor<32x1x64xf8E4M3FN> -> tensor<32x64xf8E4M3FN>
+  // CHECK-DAG: %[[RHS_SCALE_R:.*]] = tt.reshape %[[RHS_SCALE]] : tensor<1x1x64xi8> -> tensor<1x64xi8>
+  // CHECK-DAG: %[[RHS_SCALE_T:.*]] = tt.trans %[[RHS_SCALE_R]] {order = array<i32: 1, 0>} : tensor<1x64xi8> -> tensor<64x1xi8>
+  // CHECK: tt.dot_scaled %[[LHS_R]] scale %[[LHS_SCALE_R]], %[[RHS_R]] scale %[[RHS_SCALE_T]], %{{.*}} lhs = e4m3 rhs = e4m3 {fastMath = true} : tensor<16x32xf8E4M3FN>, tensor<16x1xi8> * tensor<32x64xf8E4M3FN>, tensor<64x1xi8> -> tensor<16x64xf32>
+  %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale
+    <dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [], rhs_batching_dimensions = [], lhs_contracting_dimensions = [2], rhs_contracting_dimensions = [0]>,
+     fastMath = true, lhs_elem_type = f8E4M3FN, rhs_elem_type = f8E4M3FN> : tensor<1x16x32xf8E4M3FN>,
+    tensor<1x16x1xi8> * tensor<32x1x64xf8E4M3FN>, tensor<1x1x64xi8> -> tensor<1x16x1x64xf32>
+  %1 = arith.addf %acc, %0 : tensor<1x16x1x64xf32>
+  return %1 : tensor<1x16x1x64xf32>
 }
 
 // -----
@@ -208,16 +277,16 @@ func.func @reverse_scan_lowering_carry(%input0: tensor<16xf32>, %init0: tensor<1
 
 // -----
 
-// CHECK: func @lower_dot_scaled_without_add_falls_back_to_xtile(%[[LHS:.*]]: tensor<128x128xf8E5M2>, %[[LHS_SCALE:.*]]: tensor<128x4xi8>, %[[RHS:.*]]: tensor<128x256xf8E5M2>, %[[RHS_SCALE:.*]]: tensor<256x4xi8>) -> tensor<128x256xf32> {
+// CHECK: func @lower_dot_scaled_without_add_falls_back_to_xtile(%[[LHS:.*]]: tensor<128x128xf8E5M2>, %[[LHS_SCALE:.*]]: tensor<128x4xi8>, %[[RHS:.*]]: tensor<128x256xf8E5M2>, %[[RHS_SCALE:.*]]: tensor<4x256xi8>) -> tensor<128x256xf32> {
 func.func @lower_dot_scaled_without_add_falls_back_to_xtile(
   %lhs: tensor<128x128xf8E5M2>, %lhs_scale: tensor<128x4xi8>,
-  %rhs: tensor<128x256xf8E5M2>, %rhs_scale: tensor<256x4xi8>)
+  %rhs: tensor<128x256xf8E5M2>, %rhs_scale: tensor<4x256xi8>)
   -> tensor<128x256xf32> {
-  // CHECK: %[[RES:.*]] = xtile.dot_scaled %[[LHS]] scale %[[LHS_SCALE]], %[[RHS]] scale %[[RHS_SCALE]] {{.*}}fastMath = true{{.*}} : tensor<128x128xf8E5M2>, tensor<128x4xi8> * tensor<128x256xf8E5M2>, tensor<256x4xi8> -> tensor<128x256xf32>
+  // CHECK: %[[RES:.*]] = xtile.dot_scaled %[[LHS]] scale %[[LHS_SCALE]], %[[RHS]] scale %[[RHS_SCALE]] {{.*}}fastMath = true{{.*}} : tensor<128x128xf8E5M2>, tensor<128x4xi8> * tensor<128x256xf8E5M2>, tensor<4x256xi8> -> tensor<128x256xf32>
   %0 = xtile.dot_scaled %lhs scale %lhs_scale, %rhs scale %rhs_scale
     <dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [], rhs_batching_dimensions = [], lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
      fastMath = true, lhs_elem_type = f8E5M2, rhs_elem_type = f8E5M2> : tensor<128x128xf8E5M2>,
-    tensor<128x4xi8> * tensor<128x256xf8E5M2>, tensor<256x4xi8> -> tensor<128x256xf32>
+    tensor<128x4xi8> * tensor<128x256xf8E5M2>, tensor<4x256xi8> -> tensor<128x256xf32>
   // CHECK: return %[[RES]] : tensor<128x256xf32>
   return %0 : tensor<128x256xf32>
 }

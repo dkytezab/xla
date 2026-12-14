@@ -657,6 +657,8 @@ def DotScaledOp : XTile_Op<"dot_scaled", [Pure, AttrSizedOperandSegments]> {
     let description = [{
         $result = matrix_multiply(scale($lhs, $lhs_scale), scale($rhs, $rhs_scale)).
         Where scale(x, s) is a function that applies the scale per block following microscaling spec.
+        When present, $lhs_scale and $rhs_scale have the same rank and dimension order as $lhs and
+        $rhs respectively (matching `dot_dimension_numbers`).
     }];
 
     let arguments = (

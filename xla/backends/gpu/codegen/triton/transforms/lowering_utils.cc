@@ -142,10 +142,14 @@ mlir::LogicalResult GetFusedAddUnit(mlir::Operation* op,
 mlir::LogicalResult CanonicalizeOperand(mlir::ImplicitLocOpBuilder& b,
                                         mlir::Value& operand,
                                         int64_t contracting_dim_idx,
-                                        DotOperandSide side) {
+                                        DotOperandSide side,
+                                        mlir::Value counterpart_operand) {
   auto operand_tensor = mlir::cast<TensorValue>(operand);
-  absl::StatusOr<TensorValue> canonical =
-      CanonicalizeDotOperand(b, operand_tensor, contracting_dim_idx, side);
+  TensorValue counterpart_tensor =
+      counterpart_operand ? mlir::cast<TensorValue>(counterpart_operand)
+                          : nullptr;
+  absl::StatusOr<TensorValue> canonical = CanonicalizeDotOperand(
+      b, operand_tensor, contracting_dim_idx, side, counterpart_tensor);
   if (!canonical.ok()) {
     return mlir::failure();
   }
