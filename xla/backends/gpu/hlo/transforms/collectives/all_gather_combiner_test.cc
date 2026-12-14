@@ -512,5 +512,109 @@ ENTRY entry {
   EXPECT_TRUE(config.collective_backend_config().is_pipelined());
 }
 
+TEST_F(GpuAllGatherCombinerTest, CombinesLargeCoConsumedCoProducedAllGathers) {
+  // Two 64 MiB all-gathers (above the 30 MiB default threshold) produced from
+  // the same QKV dot with only lightweight ops in between, both feeding the
+  // exact same attention custom-call.
+  constexpr absl::string_view kHloString = R"(
+HloModule module
+
+ENTRY entry {
+  x = bf16[2048,1024] parameter(0)
+  w = bf16[1024,4096] parameter(1)
+  qkv = bf16[2048,4096] dot(x, w), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  k_slice = bf16[2048,2048] slice(qkv), slice={[0:2048], [0:2048]}
+  k_norm = bf16[2048,2048] exponential(k_slice)
+  v_slice = bf16[2048,2048] slice(qkv), slice={[0:2048], [2048:4096]}
+  ag_k = bf16[16384,2048] all-gather(k_norm), dimensions={0}, replica_groups={}
+  ag_v = bf16[16384,2048] all-gather(v_slice), dimensions={0}, replica_groups={}
+  k_bc = bf16[1,16384,2048] bitcast(ag_k)
+  v_bc = bf16[1,16384,2048] bitcast(ag_v)
+  ROOT attn = bf16[2048,2048] custom-call(k_bc, v_bc), custom_call_target="mosaic_gpu_v2"
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloString));
+  EXPECT_THAT(RunCombiner(module.get(), kDefaultAllGatherCombineThreshold),
+              absl_testing::IsOkAndHolds(true));
+
+  const auto instrs = module->entry_computation()->instructions();
+  EXPECT_EQ(absl::c_count_if(instrs, HloPredicateIsOp<HloOpcode::kAllGather>),
+            1);
+  auto combined =
+      absl::c_find_if(instrs, HloPredicateIsOp<HloOpcode::kAllGather>);
+  ASSERT_NE(combined, instrs.end());
+  EXPECT_EQ((*combined)->operand_count(), 2);
+}
+
+TEST_F(GpuAllGatherCombinerTest,
+       DoesNotCombineLargeAllGathersWithDifferentConsumers) {
+  constexpr absl::string_view kHloString = R"(
+HloModule module
+
+ENTRY entry {
+  x = bf16[2048,1024] parameter(0)
+  w = bf16[1024,4096] parameter(1)
+  qkv = bf16[2048,4096] dot(x, w), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  slice0 = bf16[2048,2048] slice(qkv), slice={[0:2048], [0:2048]}
+  slice1 = bf16[2048,2048] slice(qkv), slice={[0:2048], [2048:4096]}
+  ag0 = bf16[16384,2048] all-gather(slice0), dimensions={0}, replica_groups={}
+  ag1 = bf16[16384,2048] all-gather(slice1), dimensions={0}, replica_groups={}
+  c0 = bf16[2048,2048] custom-call(ag0), custom_call_target="mosaic_gpu_v2"
+  c1 = bf16[2048,2048] custom-call(ag1), custom_call_target="mosaic_gpu_v2"
+  ROOT res = (bf16[2048,2048], bf16[2048,2048]) tuple(c0, c1)
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloString));
+  EXPECT_THAT(RunCombiner(module.get(), kDefaultAllGatherCombineThreshold),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(GpuAllGatherCombinerTest,
+       DoesNotCombineLargeCoConsumedAllGathersSeparatedByHeavyProducer) {
+  // ag0 is ready at entry while ag1 depends on a heavy dot; combining them
+  // would prevent ag0 from overlapping with the dot.
+  constexpr absl::string_view kHloString = R"(
+HloModule module
+
+ENTRY entry {
+  p0 = bf16[2048,2048] parameter(0)
+  x = bf16[2048,1024] parameter(1)
+  w = bf16[1024,2048] parameter(2)
+  ag0 = bf16[16384,2048] all-gather(p0), dimensions={0}, replica_groups={}
+  d = bf16[2048,2048] dot(x, w), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  ag1 = bf16[16384,2048] all-gather(d), dimensions={0}, replica_groups={}
+  ROOT attn = bf16[2048,2048] custom-call(ag0, ag1), custom_call_target="mosaic_gpu_v2"
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloString));
+  EXPECT_THAT(RunCombiner(module.get(), kDefaultAllGatherCombineThreshold),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(GpuAllGatherCombinerTest,
+       DoesNotCombineLargeCoConsumedAllGathersWhenThresholdOverridden) {
+  constexpr absl::string_view kHloString = R"(
+HloModule module
+
+ENTRY entry {
+  x = bf16[2048,1024] parameter(0)
+  w = bf16[1024,4096] parameter(1)
+  qkv = bf16[2048,4096] dot(x, w), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  k_slice = bf16[2048,2048] slice(qkv), slice={[0:2048], [0:2048]}
+  v_slice = bf16[2048,2048] slice(qkv), slice={[0:2048], [2048:4096]}
+  ag_k = bf16[16384,2048] all-gather(k_slice), dimensions={0}, replica_groups={}
+  ag_v = bf16[16384,2048] all-gather(v_slice), dimensions={0}, replica_groups={}
+  ROOT attn = bf16[2048,2048] custom-call(ag_k, ag_v), custom_call_target="mosaic_gpu_v2"
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloString));
+  EXPECT_THAT(RunCombiner(module.get(), /*combine_threshold_bytes=*/1),
+              absl_testing::IsOkAndHolds(false));
+}
+
 }  // namespace
 }  // namespace xla::gpu

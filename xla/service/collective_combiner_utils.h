@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_SERVICE_COLLECTIVE_COMBINER_UTILS_H_
 #define XLA_SERVICE_COLLECTIVE_COMBINER_UTILS_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -91,15 +92,46 @@ absl::StatusOr<bool> CombineInstructionsByKey(
   }
 
   bool changed = false;
-  // Only a combine can change the graph, so the reachability map and the post
-  // order stay valid until then. A null map means they have to be rebuilt.
+  // Only a combine can change the graph, so the reachability map, depth/height
+  // maps, and the post order stay valid until then. A null map means they have
+  // to be rebuilt.
   std::unique_ptr<HloReachabilityMap> reachability;
   std::vector<HloInstruction*> post_order;
+  absl::flat_hash_map<const HloInstruction*, int64_t> collective_depth;
+  absl::flat_hash_map<const HloInstruction*, int64_t> collective_height;
+
+  auto is_collective_for_critical_path = [&](const HloInstruction* inst) {
+    if (keys.contains(inst)) {
+      return true;
+    }
+    HloOpcode op = inst->opcode();
+    if (op == HloOpcode::kAsyncStart) {
+      op = inst->async_wrapped_opcode();
+    }
+    switch (op) {
+      case HloOpcode::kAllGather:
+      case HloOpcode::kAllGatherStart:
+      case HloOpcode::kAllReduce:
+      case HloOpcode::kAllReduceStart:
+      case HloOpcode::kAllToAll:
+      case HloOpcode::kCollectiveBroadcast:
+      case HloOpcode::kCollectivePermute:
+      case HloOpcode::kCollectivePermuteStart:
+      case HloOpcode::kCollectiveReduce:
+      case HloOpcode::kRaggedAllToAll:
+      case HloOpcode::kReduceScatter:
+        return true;
+      default:
+        return false;
+    }
+  };
 
   // Keys are removed after the instruction is combined (or never will be).
   while (!keys.empty()) {
     std::vector<HloInstruction*> to_combine;
     int64_t to_combine_bytes = 0;
+    int64_t group_max_depth = 0;
+    int64_t group_max_height = 0;
     absl::flat_hash_set<HloInstruction*>* group = nullptr;
 
     // Recompute reachability after every combine group because we can't
@@ -108,6 +140,47 @@ absl::StatusOr<bool> CombineInstructionsByKey(
     if (reachability == nullptr) {
       reachability = HloReachabilityMap::Build(computation);
       post_order = computation->MakeInstructionPostOrder();
+      collective_depth.clear();
+      collective_depth.reserve(post_order.size());
+      for (const HloInstruction* inst : post_order) {
+        int64_t depth = 0;
+        auto consider_pred = [&](const HloInstruction* pred) {
+          auto it = collective_depth.find(pred);
+          if (it != collective_depth.end()) {
+            depth = std::max(
+                depth,
+                it->second + (is_collective_for_critical_path(pred) ? 1 : 0));
+          }
+        };
+        for (const HloInstruction* operand : inst->operands()) {
+          consider_pred(operand);
+        }
+        for (const HloInstruction* pred : inst->control_predecessors()) {
+          consider_pred(pred);
+        }
+        collective_depth[inst] = depth;
+      }
+      collective_height.clear();
+      collective_height.reserve(post_order.size());
+      for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
+        const HloInstruction* inst = *it;
+        int64_t height = 0;
+        auto consider_succ = [&](const HloInstruction* succ) {
+          auto succ_it = collective_height.find(succ);
+          if (succ_it != collective_height.end()) {
+            height = std::max(
+                height, succ_it->second +
+                            (is_collective_for_critical_path(succ) ? 1 : 0));
+          }
+        };
+        for (const HloInstruction* user : inst->users()) {
+          consider_succ(user);
+        }
+        for (const HloInstruction* succ : inst->control_successors()) {
+          consider_succ(succ);
+        }
+        collective_height[inst] = height;
+      }
     }
 
     for (HloInstruction* instruction : post_order) {
@@ -184,7 +257,39 @@ absl::StatusOr<bool> CombineInstructionsByKey(
         break;
       }
 
+      // Avoid combining a deeper/later instruction from one parallel branch
+      // with a shallower/earlier instruction from another independent branch
+      // (when DFS post-order visits one branch to completion before starting
+      // the next). Such a combine creates an artificial cross-branch dependency
+      // that strictly lengthens the collective critical path and serializes
+      // independent branches.
+      const int64_t inst_depth = collective_depth[instruction];
+      const int64_t inst_height = collective_height[instruction];
+      if (!to_combine.empty() && inst_depth < group_max_depth &&
+          inst_height > group_max_height) {
+        VLOG(1) << "Instruction " << instruction->ToShortString()
+                << " (depth=" << inst_depth << ", height=" << inst_height
+                << ") would serialize across independent branches with group "
+                   "(depth="
+                << group_max_depth << ", height=" << group_max_height
+                << "), skipping.";
+        if (computation->parent()
+                ->config()
+                .debug_options()
+                .xla_enable_enzyme_comms_opt()) {
+          continue;
+        }
+        break;
+      }
+
       VLOG(1) << "Adding instruction to set.";
+      if (to_combine.empty()) {
+        group_max_depth = inst_depth;
+        group_max_height = inst_height;
+      } else {
+        group_max_depth = std::max(group_max_depth, inst_depth);
+        group_max_height = std::max(group_max_height, inst_height);
+      }
       to_combine.push_back(instruction);
       to_combine_bytes += instruction_bytes;
       keys.erase(it);
