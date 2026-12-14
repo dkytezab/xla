@@ -196,8 +196,10 @@ absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
   // dimensions, and maps these candidate outputs along with `block_k` to the
   // fusion's tiling space. It verifies that all constraints are satisfied and
   // that backward-propagating the root tile results in the expected tile sizes
-  // [1, ..., 1, block_m, block_n] at the core `dot` instruction. `block_m`
-  // (`block_n`) is omitted if the LHS (RHS) has no non-contracting dimension.
+  // at the core `dot` instruction: `block_m` (`block_n`) on the innermost
+  // non-unit LHS (RHS) non-contracting dimension when present (or the
+  // innermost one if all are unit), and `1` on all batch and remaining
+  // non-contracting dimensions.
   // TODO(b/515334583): when supported, we can propagate tile from the dot
   // directly, avoiding the need to play with the output tiles.
   using DimensionSemantics = TilingSpace::DimensionSemantics;
@@ -207,20 +209,28 @@ absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
   // no M (or N) tile.
   ABSL_ASSIGN_OR_RETURN(auto operands_dims, DotOperandDims::FromDot(dot));
   llvm::SmallVector<int64_t, 2> mn_tile_sizes;
-  if (operands_dims[0].Rank(DotOperandDims::kNonContracting) > 0) {
-    mn_tile_sizes.push_back(config.block_m);
-  }
-  if (operands_dims[1].Rank(DotOperandDims::kNonContracting) > 0) {
-    mn_tile_sizes.push_back(config.block_n);
-  }
-  auto with_leading_ones = [&](int64_t rank) {
-    llvm::SmallVector<int64_t> tile_sizes(rank - mn_tile_sizes.size(), 1);
-    tile_sizes.append(mn_tile_sizes);
-    return tile_sizes;
+  llvm::SmallVector<int64_t> expected_dot_tile_sizes(
+      operands_dims[0].Rank(DotOperandDims::kBatch), 1);
+  auto append_nc_tiles = [&](const DotOperandDims& dims, int64_t block_size) {
+    std::vector<int64_t> nc_sizes = dims.Sizes(DotOperandDims::kNonContracting);
+    if (nc_sizes.empty()) {
+      return;
+    }
+    int64_t tiled_idx = static_cast<int64_t>(nc_sizes.size()) - 1;
+    for (int64_t i = tiled_idx; i >= 0; --i) {
+      if (nc_sizes[i] > 1) {
+        tiled_idx = i;
+        break;
+      }
+    }
+    int64_t offset = static_cast<int64_t>(expected_dot_tile_sizes.size());
+    expected_dot_tile_sizes.append(nc_sizes.size(), 1);
+    expected_dot_tile_sizes[offset + tiled_idx] = block_size;
+    mn_tile_sizes.push_back(block_size);
   };
+  append_nc_tiles(operands_dims[0], config.block_m);
+  append_nc_tiles(operands_dims[1], config.block_n);
 
-  llvm::SmallVector<int64_t> expected_dot_tile_sizes =
-      with_leading_ones(dot->shape().dimensions().size());
   if (fusion_adaptor.GetRoots().size() != 1) {
     return absl::InternalError(
         absl::StrCat("Expected fusion to have a single root, got ",
@@ -232,7 +242,9 @@ absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
         absl::StrCat("Expected computation root shape to have rank >= ",
                      mn_tile_sizes.size(), ", got ", root_rank));
   }
-  llvm::SmallVector<int64_t> parallel_tile_sizes = with_leading_ones(root_rank);
+  llvm::SmallVector<int64_t> parallel_tile_sizes(
+      root_rank - mn_tile_sizes.size(), 1);
+  parallel_tile_sizes.append(mn_tile_sizes);
   absl::c_sort(parallel_tile_sizes);
 
   do {

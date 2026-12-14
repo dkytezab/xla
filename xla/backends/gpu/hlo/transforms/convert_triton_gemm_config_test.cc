@@ -359,5 +359,40 @@ ENTRY entry {
 )"));
 }
 
+TEST_F(ConvertTritonGemmConfigTest, MultipleNonContractingDims) {
+  absl::string_view hlo = R"(
+scaled_dot {
+  lhs = f8e4m3fn[64,32,2112] parameter(0)
+  rhs = f8e4m3fn[2112,1024,1] parameter(1)
+  lhs_scale = f8e8m0fnu[64,32,66] parameter(2)
+  rhs_scale = f8e8m0fnu[66,1024,1] parameter(3)
+  ROOT dot = f32[64,32,1024,1] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+      lhs_contracting_dims={2}, rhs_contracting_dims={0}
+}
+
+ENTRY entry {
+  p0 = f8e4m3fn[64,32,2112] parameter(0)
+  p1 = f8e4m3fn[2112,1024,1] parameter(1)
+  p2 = f8e8m0fnu[64,32,66] parameter(2)
+  p3 = f8e8m0fnu[66,1024,1] parameter(3)
+  ROOT fusion = f32[64,32,1024,1] fusion(p0, p1, p2, p3),
+    kind=kCustom, calls=scaled_dot, backend_config={
+      "fusion_backend_config": {
+        "kind":"__triton_gemm",
+        "triton_gemm_config": {
+          "block_m":"128", "block_n":"64", "block_k":"128",
+          "num_stages":"1", "num_warps":"4", "num_ctas":"1"
+        }
+      }
+    }
+})";
+
+  std::unique_ptr<VerifiedHloModule> module = RunConvertTritonGemmConfig(hlo);
+  EXPECT_THAT(RunFileCheck(module->ToString(), R"(
+    CHECK: "output_tiles":[{"sizes":["1","128","64","1"]}]
+  )"),
+              IsOkAndHolds(true));
+}
+
 }  // namespace
 }  // namespace xla::gpu
