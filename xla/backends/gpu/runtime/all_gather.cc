@@ -30,10 +30,10 @@ limitations under the License.
 #include "llvm/ADT/bit.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
-#include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_ops_utils.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
+#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -237,16 +237,11 @@ absl::StatusOr<AllGatherInfo> BuildAllGatherInfo(
                                num_devices,
                                static_cast<int32_t>(grid.num_blocks)));
   for (const llvm::SmallVector<int64_t>& tile_sizes : output_tiles) {
-    int64_t padded_tile_elements = 1;
-    for (int64_t dim_tile : tile_sizes) {
-      const int64_t padded_dim =
-          static_cast<int64_t>(llvm::bit_ceil(static_cast<uint64_t>(dim_tile)));
-      if (padded_dim > kMaxTensorNumElements / padded_tile_elements) {
-        return absl::UnimplementedError(absl::StrFormat(
-            "All-gather padded tile exceeds Triton's %d-element limit.",
-            kMaxTensorNumElements));
-      }
-      padded_tile_elements *= padded_dim;
+    absl::StatusOr<llvm::SmallVector<int64_t>> padded =
+        GetCheckedPaddedTileSizes(*all_gather, tile_sizes);
+    if (!padded.ok()) {
+      return absl::UnimplementedError(
+          absl::StrCat("All-gather: ", padded.status().message()));
     }
   }
 

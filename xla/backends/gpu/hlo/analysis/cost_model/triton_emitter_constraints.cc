@@ -29,6 +29,7 @@ limitations under the License.
 #include "llvm/Support/MathExtras.h"
 #include "xla/codegen/tiling/tiled_hlo.h"
 #include "xla/codegen/tiling/tiling_space.h"
+#include "xla/codegen/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/decision.h"

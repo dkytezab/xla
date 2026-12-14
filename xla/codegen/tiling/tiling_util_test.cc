@@ -20,6 +20,9 @@ limitations under the License.
 
 #include <memory>
 
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/utils/hlo_traversal.h"
@@ -28,6 +31,10 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using TilingUtilTest = HloHardwareIndependentTestBase;
 
 TEST_F(TilingUtilTest, IsSameShapeMultiOutputFusion_SameShapes) {
@@ -121,6 +128,27 @@ TEST_F(TilingUtilTest, IsSameShapeMultiOutputFusion_SingleOutput) {
       module->entry_computation()->root_instruction());
   EXPECT_FALSE(
       IsSameShapeMultiOutputFusion(adaptor->GetRoots(), Shape::Equal()));
+}
+
+TEST_F(TilingUtilTest, GetCheckedPaddedTileSizes) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule m
+    ENTRY entry {
+      ROOT p0 = f32[2048,1024] parameter(0)
+    }
+  )"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(GetCheckedPaddedTileSizes(*root, {3, 16, 5}),
+              IsOkAndHolds(ElementsAre(4, 16, 8)));
+  EXPECT_THAT(GetCheckedPaddedTileSizes(*root, {1024, 1024}),
+              IsOkAndHolds(ElementsAre(1024, 1024)));
+  EXPECT_THAT(GetCheckedPaddedTileSizes(*root, {0, 8}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Bad tile for p0: tile {0,8}")));
+  EXPECT_THAT(GetCheckedPaddedTileSizes(*root, {2048, 1024}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Bad tile for p0: tile {2048,1024}")));
 }
 
 }  // namespace

@@ -15,13 +15,60 @@ limitations under the License.
 
 #include "xla/codegen/tiling/tiling_util.h"
 
+#include <cstdint>
+
 #include "absl/algorithm/container.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/MathExtras.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/shape.h"
 
 namespace xla {
+
+llvm::SmallVector<int64_t> GetPaddedTileSizes(
+    llvm::ArrayRef<int64_t> tile_sizes) {
+  llvm::SmallVector<int64_t> result;
+  result.reserve(tile_sizes.size());
+  for (int64_t value : tile_sizes) {
+    // If tile size is 0, treat it as 1 to avoid crash and empty tensors.
+    result.push_back(value == 0 ? 1 : llvm::PowerOf2Ceil(value));
+  }
+  return result;
+}
+
+absl::Status BadTileError(const HloInstruction& op,
+                          absl::Span<const int64_t> tile) {
+  return absl::InvalidArgumentError(absl::StrCat(
+      "Bad tile for ", op.name(), ": tile {", absl::StrJoin(tile, ","),
+      "}, shape ", op.shape().ToString()));
+}
+
+absl::StatusOr<llvm::SmallVector<int64_t>> GetCheckedPaddedTileSizes(
+    const HloInstruction& op, absl::Span<const int64_t> tile_sizes) {
+  if (absl::c_any_of(tile_sizes, [](int64_t s) {
+        return s <= 0 || s > kMaxTensorNumElements;
+      })) {
+    return BadTileError(op, tile_sizes);
+  }
+  llvm::SmallVector<int64_t> padded =
+      GetPaddedTileSizes(llvm::ArrayRef<int64_t>(tile_sizes));
+  int64_t product = 1;
+  for (int64_t dim : padded) {
+    if (dim > kMaxTensorNumElements / product) {
+      return BadTileError(op, tile_sizes);
+    }
+    product *= dim;
+  }
+  return padded;
+}
 
 bool IsSameShapeMultiOutputFusion(absl::Span<const HloInstructionAdaptor> roots,
                                   Shape::Equal eq) {

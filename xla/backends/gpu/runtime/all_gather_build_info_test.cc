@@ -355,24 +355,24 @@ TEST_F(BuildAllGatherInfoTest, FailsWhenPaddedTileExceedsMaxTritonElements) {
   // 8-GPU u8[1,17,5,5,8193] -> u8[8,17,5,5,8193] (26.57 MiB <= 32 MiB):
   // blocks_per_rank = 16, GreedyPowerOfTwoTiles produces [1, 2, 8, 8, 16384]
   // = 2,097,152 > kMaxTensorNumElements (1,048,576).
-  EXPECT_THAT(BuildInfo(U8, /*input_dims=*/{1, 17, 5, 5, 8193},
-                        /*replica_groups=*/{0, 1, 2, 3, 4, 5, 6, 7}),
-              StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("exceeds Triton's 1048576-element limit")));
+  EXPECT_THAT(
+      BuildInfo(U8, /*input_dims=*/{1, 17, 5, 5, 8193},
+                /*replica_groups=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("Bad tile for")));
   // 2-GPU u8[2,129,131073] -> u8[4,129,131073] (64.5 MiB in (32 MiB, 128 MiB]):
   // blocks_per_rank = 64, GreedyPowerOfTwoTiles produces [1, 8, 262144] =
   // 2,097,152 > kMaxTensorNumElements (1,048,576).
-  EXPECT_THAT(BuildInfo(U8, /*input_dims=*/{2, 129, 131073},
-                        /*replica_groups=*/{0, 1}),
-              StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("exceeds Triton's 1048576-element limit")));
+  EXPECT_THAT(
+      BuildInfo(U8, /*input_dims=*/{2, 129, 131073},
+                /*replica_groups=*/{0, 1}),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("Bad tile for")));
   // 8-GPU bf16[1,17,3,131073] -> bf16[8,17,3,131073] (102 MiB <= 128 MiB):
   // blocks_per_rank = 16, GreedyPowerOfTwoTiles produces [1, 2, 4, 262144] =
   // 2,097,152 > kMaxTensorNumElements (1,048,576).
-  EXPECT_THAT(BuildInfo(BF16, /*input_dims=*/{1, 17, 3, 131073},
-                        /*replica_groups=*/{0, 1, 2, 3, 4, 5, 6, 7}),
-              StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("exceeds Triton's 1048576-element limit")));
+  EXPECT_THAT(
+      BuildInfo(BF16, /*input_dims=*/{1, 17, 3, 131073},
+                /*replica_groups=*/{0, 1, 2, 3, 4, 5, 6, 7}),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("Bad tile for")));
   // Power-of-two dims u8[1,16,4,4,8192] -> u8[8,16,4,4,8192] (16 MiB) tile to
   // [1, 1, 4, 4, 8192] = 131,072 <= 1,048,576 -> ok.
   EXPECT_THAT(BuildInfo(U8, /*input_dims=*/{1, 16, 4, 4, 8192},
